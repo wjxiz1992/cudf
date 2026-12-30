@@ -30,6 +30,8 @@ import java.nio.channels.FileChannel.MapMode;
  * Be aware that the off heap memory limits set by Java do not apply to these buffers.
  */
 public class HostMemoryBuffer extends MemoryBuffer {
+  final PqHost pqHistory;
+  volatile PqHost.Drain pqDrain;
   static final boolean defaultPreferPinned;
   private static final Logger log = LoggerFactory.getLogger(HostMemoryBuffer.class);
 
@@ -187,10 +189,12 @@ public class HostMemoryBuffer extends MemoryBuffer {
 
   HostMemoryBuffer(long address, long length, MemoryBufferCleaner cleaner) {
     super(address, length, cleaner);
+    pqHistory = PqDiag.ON ? new PqHost() : null;
   }
 
   private HostMemoryBuffer(long address, long lengthInBytes, HostMemoryBuffer parent) {
     super(address, lengthInBytes, parent);
+    pqHistory = parent.pqHistory;
     // This is a slice so we are not going to mark it as allocated
   }
 
@@ -277,6 +281,13 @@ public class HostMemoryBuffer extends MemoryBuffer {
     long requestedAddress = this.address + offset;
     addressOutOfBoundsCheck(requestedAddress, 1, "setByte");
     UnsafeMemoryAccessor.setByte(requestedAddress, value);
+    if (pqHistory != null) {
+      try {
+        pqHistory.putByte(requestedAddress, value);
+      } catch (RuntimeException | OutOfMemoryError e) {
+        System.err.println("PQA INCOMPLETE op=fill");
+      }
+    }
   }
 
   /**
@@ -293,6 +304,15 @@ public class HostMemoryBuffer extends MemoryBuffer {
     long requestedAddress = this.address + srcOffset;
     addressOutOfBoundsCheck(requestedAddress, len, "getBytes");
     UnsafeMemoryAccessor.getBytes(dst, dstOffset, requestedAddress, len);
+    PqHost.Drain drain = pqDrain;
+    if (drain != null) {
+      try {
+        drain.accept(dst, dstOffset, srcOffset, len);
+      } catch (RuntimeException | OutOfMemoryError e) {
+        pqDrain = null;
+        System.err.println("PQA INCOMPLETE op=drain");
+      }
+    }
   }
 
   /**
@@ -307,6 +327,13 @@ public class HostMemoryBuffer extends MemoryBuffer {
     long requestedAddress = this.address + offset;
     addressOutOfBoundsCheck(requestedAddress, len, "setBytes");
     UnsafeMemoryAccessor.setBytes(requestedAddress, data, srcOffset, len);
+    if (pqHistory != null) {
+      try {
+        pqHistory.put(requestedAddress, data, srcOffset, len);
+      } catch (RuntimeException | OutOfMemoryError e) {
+        System.err.println("PQA INCOMPLETE op=fill");
+      }
+    }
   }
 
   /**

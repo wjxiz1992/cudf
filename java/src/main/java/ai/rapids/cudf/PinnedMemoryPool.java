@@ -282,6 +282,7 @@ public final class PinnedMemoryPool implements AutoCloseable {
       }
     }
     this.poolSize = poolSize;
+    if (PqDiag.ON) PqDiag.warmup();
   }
 
   @Override

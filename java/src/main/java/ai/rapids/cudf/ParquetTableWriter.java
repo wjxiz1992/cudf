@@ -16,6 +16,8 @@ public final class ParquetTableWriter extends TableWriter {
   }
 
   private final HostBufferConsumer consumer;
+  private final PqConsumer probe;
+  private boolean writeFailed;
   private final HostMemoryAllocator hostMemoryAllocator;
 
   ParquetTableWriter(ParquetWriterOptions options, File outputFile) {
@@ -40,33 +42,45 @@ public final class ParquetTableWriter extends TableWriter {
         options.getFlatParquetFieldId(),
         outputFile.getAbsolutePath()));
     this.consumer = null;
+    this.probe = null;
     this.hostMemoryAllocator = DefaultHostMemoryAllocator.get();
   }
 
   ParquetTableWriter(ParquetWriterOptions options, HostBufferConsumer consumer,
       HostMemoryAllocator hostMemoryAllocator) {
-    super(writeParquetBufferBegin(options.getFlatColumnNames(),
-        options.getTopLevelChildren(),
-        options.getFlatNumChildren(),
-        options.getFlatIsNullable(),
-        options.getMetadataKeys(),
-        options.getMetadataValues(),
-        options.getCompressionType().nativeId,
-        options.getRowGroupSizeRows(),
-        options.getRowGroupSizeBytes(),
-        options.getMaxDictionarySize(),
-        options.getDictionaryPolicy().nativeId,
-        options.getStatisticsFrequency().nativeId,
-        options.getStatisticsTruncateLength(),
-        options.getFlatIsTimeTypeInt96(),
-        options.getFlatPrecision(),
-        options.getFlatIsMap(),
-        options.getFlatIsBinary(),
-        options.getFlatHasParquetFieldId(),
-        options.getFlatParquetFieldId(),
-        consumer, hostMemoryAllocator));
-    this.consumer = consumer;
+    super(0);
+    this.probe = PqDiag.ON && consumer != null ? new PqConsumer(consumer) : null;
+    this.consumer = probe == null ? consumer : probe;
     this.hostMemoryAllocator = hostMemoryAllocator;
+    try {
+      this.writerHandle = writeParquetBufferBegin(options.getFlatColumnNames(),
+          options.getTopLevelChildren(),
+          options.getFlatNumChildren(),
+          options.getFlatIsNullable(),
+          options.getMetadataKeys(),
+          options.getMetadataValues(),
+          options.getCompressionType().nativeId,
+          options.getRowGroupSizeRows(),
+          options.getRowGroupSizeBytes(),
+          options.getMaxDictionarySize(),
+          options.getDictionaryPolicy().nativeId,
+          options.getStatisticsFrequency().nativeId,
+          options.getStatisticsTruncateLength(),
+          options.getFlatIsTimeTypeInt96(),
+          options.getFlatPrecision(),
+          options.getFlatIsMap(),
+          options.getFlatIsBinary(),
+          options.getFlatHasParquetFieldId(),
+          options.getFlatParquetFieldId(),
+          this.consumer, probe == null ? hostMemoryAllocator : probe.track(hostMemoryAllocator));
+    } catch (RuntimeException | Error failure) {
+      if (probe != null) {
+        probe.clearLive();
+        System.err.println("PQA NATIVE_FAILURE dir=OUTPUT id=" + probe.id + " phase=begin");
+        PqDiag.end(probe.id, false);
+      }
+      throw failure;
+    }
   }
 
   @Override
@@ -83,7 +97,22 @@ public final class ParquetTableWriter extends TableWriter {
     if (writerHandle == 0) {
       throw new IllegalStateException("Writer was already closed");
     }
-    writeParquetChunk(writerHandle, tableHandle, tableMemSize);
+    if (probe == null) {
+      writeParquetChunk(writerHandle, tableHandle, tableMemSize);
+      return;
+    }
+    long previous = PqDiag.enter(probe.id);
+    try {
+      writeParquetChunk(writerHandle, tableHandle, tableMemSize);
+      probe.afterWrite();
+    } catch (RuntimeException | Error failure) {
+      writeFailed = true;
+      probe.clearLive();
+      System.err.println("PQA NATIVE_FAILURE dir=OUTPUT id=" + probe.id + " phase=write");
+      throw failure;
+    } finally {
+      PqDiag.leave(previous);
+    }
   }
 
   @Override
@@ -118,14 +147,40 @@ public final class ParquetTableWriter extends TableWriter {
   }
 
   private HostMemoryBuffer finish(boolean returnFooter) {
+    if (probe == null) {
+      return finishWriter(returnFooter);
+    }
+    boolean success = false;
+    try {
+      HostMemoryBuffer result = finishWriter(returnFooter);
+      success = !writeFailed;
+      if (success) probe.logEnd();
+      return result;
+    } catch (RuntimeException | Error failure) {
+      System.err.println("PQA NATIVE_FAILURE dir=OUTPUT id=" + probe.id + " phase=finish");
+      throw failure;
+    } finally {
+      probe.clearLive();
+      PqDiag.end(probe.id, success);
+    }
+  }
+
+  private HostMemoryBuffer finishWriter(boolean returnFooter) {
     long handle = writerHandle;
     writerHandle = 0;
     HostMemoryBuffer footer = null;
     try {
-      if (returnFooter) {
-        footer = writeParquetEndAndGetFooter(handle, hostMemoryAllocator);
-      } else {
-        writeParquetEnd(handle);
+      long previous = probe == null ? 0L : PqDiag.enter(probe.id);
+      try {
+        if (returnFooter) {
+          footer = writeParquetEndAndGetFooter(handle, hostMemoryAllocator);
+        } else {
+          writeParquetEnd(handle);
+        }
+      } finally {
+        if (probe != null) {
+          PqDiag.leave(previous);
+        }
       }
     } catch (RuntimeException | Error e) {
       if (consumer != null) {

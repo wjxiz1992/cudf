@@ -92,13 +92,10 @@ public class ParquetChunkedReader implements AutoCloseable {
                               ParquetOptions opts, HostMemoryBuffer buffer,
                               long offset, long len) {
     long[] addrsSizes = new long[]{ buffer.getAddress() + offset, len };
-    long[] handles = create(chunkSizeByteLimit,passReadLimit,  opts.getIncludeColumnNames(), opts.getReadBinaryAsString(), null,
-        addrsSizes, opts.timeUnit().typeId.getNativeId(), opts.timestampOverflowPolicy());
-    handle = handles[0];
-    if (handle == 0) {
-      throw new IllegalStateException("Cannot create native chunked Parquet reader object.");
+    if (PqDiag.ON) {
+      input = new PqInput(new HostMemoryBuffer[]{buffer}, addrsSizes);
     }
-    multiHostBufferSourceHandle = handles[1];
+    openBuffers(chunkSizeByteLimit, passReadLimit, opts, addrsSizes);
   }
 
   /**
@@ -119,13 +116,42 @@ public class ParquetChunkedReader implements AutoCloseable {
       addrsSizes[i * 2] = buffers[i].getAddress();
       addrsSizes[(i * 2) + 1] = buffers[i].getLength();
     }
-    long[] handles = create(chunkSizeByteLimit,passReadLimit,  opts.getIncludeColumnNames(), opts.getReadBinaryAsString(), null,
-        addrsSizes, opts.timeUnit().typeId.getNativeId(), opts.timestampOverflowPolicy());
-    handle = handles[0];
-    if (handle == 0) {
-      throw new IllegalStateException("Cannot create native chunked Parquet reader object.");
+    if (PqDiag.ON) {
+      input = new PqInput(buffers, addrsSizes);
     }
-    multiHostBufferSourceHandle = handles[1];
+    openBuffers(chunkSizeByteLimit, passReadLimit, opts, addrsSizes);
+  }
+
+  private PqInput input;
+
+  private void openBuffers(long chunkSizeByteLimit, long passReadLimit,
+                           ParquetOptions opts, long[] addrsSizes) {
+    PqInput trace = input;
+    long previous = trace == null ? 0 : PqDiag.enter(trace.id);
+    boolean opened = false;
+    try {
+      long[] handles = create(chunkSizeByteLimit, passReadLimit, opts.getIncludeColumnNames(),
+          opts.getReadBinaryAsString(), null, addrsSizes, opts.timeUnit().typeId.getNativeId(),
+          opts.timestampOverflowPolicy());
+      handle = handles[0];
+      if (handle == 0) {
+        throw new IllegalStateException("Cannot create native chunked Parquet reader object.");
+      }
+      multiHostBufferSourceHandle = handles[1];
+      opened = true;
+    } finally {
+      if (trace != null) {
+        trace.leave(previous);
+        if (!opened) {
+          input = null;
+          try {
+            trace.nativeFailure("create");
+          } finally {
+            trace.end();
+          }
+        }
+      }
+    }
   }
 
   /**
@@ -172,7 +198,22 @@ public class ParquetChunkedReader implements AutoCloseable {
       firstCall = false;
       return true;
     }
-    return hasNext(handle);
+    PqInput trace = input;
+    if (trace == null) {
+      return hasNext(handle);
+    }
+    long previous = PqDiag.enter(trace.id);
+    boolean ok = false;
+    try {
+      boolean more = hasNext(handle);
+      ok = true;
+      return more;
+    } finally {
+      trace.leave(previous);
+      if (!ok) {
+        trace.nativeFailure("hasNext");
+      }
+    }
   }
 
   /**
@@ -187,12 +228,53 @@ public class ParquetChunkedReader implements AutoCloseable {
       throw new IllegalStateException("Native chunked Parquet reader object may have been closed.");
     }
 
-    long[] columnPtrs = readChunk(handle);
+    PqInput trace = input;
+    long[] columnPtrs;
+    if (trace == null) {
+      columnPtrs = readChunk(handle);
+    } else {
+      long previous = PqDiag.enter(trace.id);
+      boolean ok = false;
+      try {
+        columnPtrs = readChunk(handle);
+        ok = true;
+      } finally {
+        trace.leave(previous);
+        if (!ok) {
+          trace.nativeFailure("readChunk");
+        }
+      }
+    }
     return columnPtrs != null ? Table.fromRowCountAndColumns(columnPtrs) : null;
   }
 
   @Override
   public void close() {
+    PqInput trace = input;
+    if (trace == null) {
+      closeResources();
+      return;
+    }
+    input = null;
+    trace.beforeClose();
+    long previous = PqDiag.enter(trace.id);
+    boolean ok = false;
+    try {
+      closeResources();
+      ok = true;
+    } finally {
+      trace.leave(previous);
+      try {
+        if (!ok) {
+          trace.nativeFailure("close");
+        }
+      } finally {
+        trace.end();
+      }
+    }
+  }
+
+  private void closeResources() {
     if (handle != 0) {
       close(handle);
       handle = 0;
