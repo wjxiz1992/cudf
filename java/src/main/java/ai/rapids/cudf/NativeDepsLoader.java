@@ -389,7 +389,11 @@ public class NativeDepsLoader {
       throw new RuntimeException("Error loading dependencies", e);
     }
     long t0 = System.currentTimeMillis();
-    loadDep(path, preserveDep);
+    if (baseName.equals("cudf") && PqDiag.ON) {
+      PqDiag.load(path, preserveDep || libNativeDir != null);
+    } else {
+      loadDep(path, preserveDep);
+    }
     recordTiming(timings, baseName, LOAD_MS_IDX, System.currentTimeMillis() - t0);
   }
 
@@ -547,6 +551,11 @@ public class NativeDepsLoader {
       throw new IllegalArgumentException("maxConcurrentReads must be positive");
     }
     ChunkManifest manifest = ChunkManifest.load(manifestResource);
+    boolean probe = "libcudf.so".equals(mappedName) && PqDiag.ON;
+    if (probe && (manifest.librarySize != 1267959408L || manifest.chunkCount != 38
+        || manifest.chunkSize != 33554432L)) {
+      throw new IOException("Unexpected libcudf chunk layout");
+    }
     int concurrentReads = Math.min(maxConcurrentReads, manifest.chunkCount);
     ExecutorService executor = Executors.newFixedThreadPool(concurrentReads);
     List<Future<?>> chunkFutures = new ArrayList<>(manifest.chunkCount);
@@ -560,6 +569,7 @@ public class NativeDepsLoader {
         }
         executor.shutdown();
         awaitChunks(chunkFutures, mappedName);
+        if (probe) PqDiag.checkedFile = loc;
       } finally {
         shutdownAndAwait(executor);
       }
@@ -577,7 +587,7 @@ public class NativeDepsLoader {
     long expectedCrc32 = manifest.expectedChunkCrc32(chunkIndex);
     return executor.submit(() -> {
       extractChunk(chunkResource, outputChannel, outputOffset, expectedSize, expectedCrc32,
-          manifest.zstdCompressed);
+          manifest.zstdCompressed, "libcudf.so".equals(mappedName) && PqDiag.ON ? chunkIndex : -1);
       return null;
     });
   }
@@ -628,7 +638,8 @@ public class NativeDepsLoader {
 
   private static void extractChunk(
       URL resource, FileChannel outputChannel, long outputOffset,
-      long expectedSize, long expectedCrc32, boolean zstdCompressed) throws IOException {
+      long expectedSize, long expectedCrc32, boolean zstdCompressed, int verifyIndex) throws IOException {
+    java.security.MessageDigest digest = verifyIndex < 0 ? null : PqDiag.chunkDigest();
     byte[] buffer = new byte[COPY_BUFFER_SIZE];
     ByteBuffer bytes = ByteBuffer.wrap(buffer);
     CRC32 crc = new CRC32();
@@ -648,6 +659,7 @@ public class NativeDepsLoader {
         }
 
         crc.update(buffer, 0, read);
+        if (digest != null) digest.update(buffer, 0, read);
         bytes.clear();
         bytes.limit(read);
         long writeOffset = outputOffset + totalBytes;
@@ -664,6 +676,7 @@ public class NativeDepsLoader {
       throw new IOException("Could not locate native dependency chunk " + resource, e);
     }
 
+    if (digest != null) PqDiag.checkChunk(verifyIndex, digest);
     if (totalBytes != expectedSize) {
       throw new IOException(String.format(Locale.ROOT,
           "Native dependency chunk %s has size %d bytes, expected %d",

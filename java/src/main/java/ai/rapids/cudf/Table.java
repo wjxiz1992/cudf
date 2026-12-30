@@ -1463,6 +1463,9 @@ public final class Table implements AutoCloseable {
     assert offset >= 0 && offset < buffer.length;
     long[] addrsSizes = new long[]{ buffer.getAddress() + offset, len };
     try {
+      if (PqDiag.ON) {
+        return fromRowCountAndColumns(readParquetChecked(opts, new HostMemoryBuffer[]{buffer}, addrsSizes));
+      }
       return fromRowCountAndColumns(readParquet(opts.getIncludeColumnNames(), opts.getReadBinaryAsString(),
           null, addrsSizes, opts.timeUnit().typeId.getNativeId(),
           opts.timestampOverflowPolicy()));
@@ -1486,11 +1489,38 @@ public final class Table implements AutoCloseable {
       addrsSizes[(i * 2) + 1] = buffers[i].getLength();
     }
     try {
+      if (PqDiag.ON) {
+        return fromRowCountAndColumns(readParquetChecked(opts, buffers, addrsSizes));
+      }
       return fromRowCountAndColumns(readParquet(opts.getIncludeColumnNames(), opts.getReadBinaryAsString(),
           null, addrsSizes, opts.timeUnit().typeId.getNativeId(),
           opts.timestampOverflowPolicy()));
     } finally {
       reachabilityFence(buffers);
+    }
+  }
+
+  private static long[] readParquetChecked(ParquetOptions opts, HostMemoryBuffer[] buffers,
+                                           long[] addrsSizes) {
+    PqInput trace = new PqInput(buffers, addrsSizes);
+    long previous = PqDiag.enter(trace.id);
+    boolean ok = false;
+    try {
+      long[] result = readParquet(opts.getIncludeColumnNames(), opts.getReadBinaryAsString(),
+          null, addrsSizes, opts.timeUnit().typeId.getNativeId(), opts.timestampOverflowPolicy());
+      ok = true;
+      return result;
+    } finally {
+      trace.leave(previous);
+      try {
+        if (ok) {
+          trace.beforeClose();
+        } else {
+          trace.nativeFailure("readParquet");
+        }
+      } finally {
+        trace.end();
+      }
     }
   }
 
